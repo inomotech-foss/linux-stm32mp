@@ -617,6 +617,7 @@ struct mcp251xfd_devtype_data {
 enum mcp251xfd_flags {
 	MCP251XFD_FLAGS_DOWN,
 	MCP251XFD_FLAGS_FD_MODE,
+	MCP251XFD_FLAGS_SUSPENDED,
 
 	__MCP251XFD_FLAGS_SIZE__
 };
@@ -679,6 +680,8 @@ struct mcp251xfd_priv {
 	struct mcp251xfd_devtype_data devtype_data;
 	struct can_berr_counter bec;
 	struct gpio_chip gc;
+	u32 gpio_iocon;
+	u32 gpio_iocon_mask;
 };
 
 #define MCP251XFD_IS(_model) \

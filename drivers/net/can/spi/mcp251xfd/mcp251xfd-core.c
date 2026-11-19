@@ -1710,21 +1710,36 @@ out_close_candev:
 static int mcp251xfd_stop(struct net_device *ndev)
 {
 	struct mcp251xfd_priv *priv = netdev_priv(ndev);
+	bool suspended;
 
 	netif_stop_queue(ndev);
 	set_bit(MCP251XFD_FLAGS_DOWN, priv->flags);
 	hrtimer_cancel(&priv->rx_irq_timer);
 	hrtimer_cancel(&priv->tx_irq_timer);
 	mcp251xfd_chip_interrupts_disable(priv);
+
+	/* If the system resume (or the rollback of a failed system
+	 * suspend) has failed, the interface is still quiesced: the
+	 * IRQ is disabled, the transceiver is off and the netdev is
+	 * detached. Balance this here.
+	 */
+	suspended = test_and_clear_bit(MCP251XFD_FLAGS_SUSPENDED, priv->flags);
+	if (suspended)
+		enable_irq(ndev->irq);
+
 	free_irq(ndev->irq, priv);
 	destroy_workqueue(priv->wq);
 	can_rx_offload_disable(&priv->offload);
 	mcp251xfd_chip_stop(priv, CAN_STATE_STOPPED);
-	mcp251xfd_transceiver_disable(priv);
+	if (!suspended)
+		mcp251xfd_transceiver_disable(priv);
 	mcp251xfd_ring_free(priv);
 	close_candev(ndev);
 
 	pm_runtime_put(ndev->dev.parent);
+
+	if (suspended)
+		netif_device_attach(ndev);
 
 	return 0;
 }
@@ -2437,7 +2452,192 @@ out_clks_and_vdd_disable:
 	return err;
 }
 
+static void __maybe_unused mcp251xfd_gpio_save(struct mcp251xfd_priv *priv)
+{
+	u32 mask = 0;
+	int err;
+
+	priv->gpio_iocon_mask = 0;
+
+	/* A requested GPIO keeps the chip runtime resumed. If it is
+	 * runtime suspended, there is nothing to save.
+	 */
+	if (!priv->gc.ngpio || pm_runtime_status_suspended(&priv->spi->dev))
+		return;
+
+	err = regmap_read(priv->map_reg, MCP251XFD_REG_IOCON,
+			  &priv->gpio_iocon);
+	if (err) {
+		netdev_warn(priv->ndev,
+			    "Failed to save GPIO state: %pe\n", ERR_PTR(err));
+		return;
+	}
+
+	/* Pins used by the driver are configured by mcp251xfd_chip_start() */
+	if (!priv->xstbyen)
+		mask |= MCP251XFD_REG_IOCON_PM(0) |
+			MCP251XFD_REG_IOCON_TRIS(0) |
+			MCP251XFD_REG_IOCON_LAT(0);
+	if (!priv->rx_int)
+		mask |= MCP251XFD_REG_IOCON_PM(1) |
+			MCP251XFD_REG_IOCON_TRIS(1) |
+			MCP251XFD_REG_IOCON_LAT(1);
+
+	priv->gpio_iocon_mask = mask;
+}
+
+static int __maybe_unused
+mcp251xfd_gpio_restore(const struct mcp251xfd_priv *priv)
+{
+	u32 mask;
+	int err;
+
+	if (!priv->gpio_iocon_mask)
+		return 0;
+
+	/* The softreset has configured the pins as inputs. Restore
+	 * the latches first, so that outputs don't glitch when the
+	 * direction is restored.
+	 */
+	mask = priv->gpio_iocon_mask & MCP251XFD_REG_IOCON_LAT_MASK;
+	err = regmap_update_bits(priv->map_reg, MCP251XFD_REG_IOCON,
+				 mask, priv->gpio_iocon & mask);
+	if (err)
+		return err;
+
+	mask = priv->gpio_iocon_mask & ~MCP251XFD_REG_IOCON_LAT_MASK;
+	return regmap_update_bits(priv->map_reg, MCP251XFD_REG_IOCON,
+				  mask, priv->gpio_iocon & mask);
+}
+
+/* Counterpart of the quiescing done in mcp251xfd_suspend(). The chip
+ * must be runtime resumed. If this fails, the interface stays
+ * quiesced and MCP251XFD_FLAGS_SUSPENDED stays set, so that
+ * mcp251xfd_stop() knows what to tear down and the next system
+ * suspend/resume cycle retries.
+ */
+static int __maybe_unused mcp251xfd_resume_restart(struct mcp251xfd_priv *priv)
+{
+	struct net_device *ndev = priv->ndev;
+	int err;
+
+	err = mcp251xfd_gpio_restore(priv);
+	if (err)
+		return err;
+
+	if (!netif_running(ndev) ||
+	    !test_bit(MCP251XFD_FLAGS_SUSPENDED, priv->flags))
+		return 0;
+
+	err = mcp251xfd_transceiver_enable(priv);
+	if (err)
+		return err;
+
+	err = mcp251xfd_chip_start(priv);
+	if (err)
+		goto out_transceiver_disable;
+
+	clear_bit(MCP251XFD_FLAGS_DOWN, priv->flags);
+	enable_irq(ndev->irq);
+
+	err = mcp251xfd_chip_interrupts_enable(priv);
+	if (err)
+		goto out_chip_stop;
+
+	clear_bit(MCP251XFD_FLAGS_SUSPENDED, priv->flags);
+
+	/* The controller has been reset, a Bus Off condition from
+	 * before the suspend is gone and its pending restart has been
+	 * cancelled.
+	 */
+	netif_carrier_on(ndev);
+	netif_device_attach(ndev);
+
+	return 0;
+
+out_chip_stop:
+	set_bit(MCP251XFD_FLAGS_DOWN, priv->flags);
+	disable_irq(ndev->irq);
+	hrtimer_cancel(&priv->rx_irq_timer);
+	hrtimer_cancel(&priv->tx_irq_timer);
+	mcp251xfd_chip_stop(priv, CAN_STATE_STOPPED);
+out_transceiver_disable:
+	mcp251xfd_transceiver_disable(priv);
+
+	return err;
+}
+
+static int __maybe_unused mcp251xfd_suspend(struct device *device)
+{
+	struct mcp251xfd_priv *priv = dev_get_drvdata(device);
+	struct net_device *ndev = priv->ndev;
+	unsigned int i;
+	int err;
+
+	/* Skip an interface that is still quiesced due to a failed resume */
+	if (netif_running(ndev) &&
+	    !test_and_set_bit(MCP251XFD_FLAGS_SUSPENDED, priv->flags)) {
+		/* The IRQ handler and the Bus Off restart both wake
+		 * the TX queue, the latter also restarts the chip.
+		 * Quiesce them first, then stop the TX queue and wait
+		 * for a running mcp251xfd_start_xmit().
+		 */
+		set_bit(MCP251XFD_FLAGS_DOWN, priv->flags);
+		disable_irq(ndev->irq);
+		hrtimer_cancel(&priv->rx_irq_timer);
+		hrtimer_cancel(&priv->tx_irq_timer);
+		cancel_delayed_work_sync(&priv->can.restart_work);
+
+		netif_device_detach(ndev);
+		netif_tx_disable(ndev);
+		cancel_work_sync(&priv->tx_work);
+
+		mcp251xfd_chip_stop(priv, CAN_STATE_SLEEPING);
+
+		/* Pending TX objects are lost, the TX ring restarts empty */
+		for (i = 0; i < priv->can.echo_skb_max; i++) {
+			if (!priv->can.echo_skb[i])
+				continue;
+
+			can_free_echo_skb(ndev, i, NULL);
+			ndev->stats.tx_dropped++;
+		}
+
+		mcp251xfd_transceiver_disable(priv);
+	}
+
+	mcp251xfd_gpio_save(priv);
+
+	err = pm_runtime_force_suspend(device);
+	if (!err)
+		return 0;
+
+	/* mcp251xfd_runtime_suspend() has put the chip into sleep
+	 * mode before it failed, and the PM core doesn't call
+	 * mcp251xfd_resume() now. Wake the chip and undo the above.
+	 */
+	if (mcp251xfd_chip_softreset(priv) || mcp251xfd_chip_clock_init(priv))
+		return err;
+
+	mcp251xfd_resume_restart(priv);
+
+	return err;
+}
+
+static int __maybe_unused mcp251xfd_resume(struct device *device)
+{
+	struct mcp251xfd_priv *priv = dev_get_drvdata(device);
+	int err;
+
+	err = pm_runtime_force_resume(device);
+	if (err)
+		return err;
+
+	return mcp251xfd_resume_restart(priv);
+}
+
 static const struct dev_pm_ops mcp251xfd_pm_ops = {
+	SET_SYSTEM_SLEEP_PM_OPS(mcp251xfd_suspend, mcp251xfd_resume)
 	SET_RUNTIME_PM_OPS(mcp251xfd_runtime_suspend,
 			   mcp251xfd_runtime_resume, NULL)
 };
