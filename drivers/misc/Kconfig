@@ -484,7 +484,8 @@ config PWRSEQ_QUECTEL
 	  The modem PWRKEY and RESET inputs emulate buttons: the GPIO line
 	  must be asserted for a given time and then released. The modem is
 	  powered on when the driver probes and powered off during system
-	  shutdown.
+	  shutdown. If the modem STATUS output is connected, the driver only
+	  asserts PWRKEY when the modem is not in the wanted state yet.
 	  The driver can also switch the modem USB VBUS supply off during
 	  system suspend, so that the modem can enter sleep mode independently
 	  of the state of the bus.

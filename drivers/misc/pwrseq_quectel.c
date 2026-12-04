@@ -5,7 +5,10 @@
  * Copyright (C) 2026 Victor Bertin <victor.bertin@b-on.com>
  */
 #include <linux/delay.h>
+#include <linux/devm-helpers.h>
 #include <linux/gpio/consumer.h>
+#include <linux/iopoll.h>
+#include <linux/jiffies.h>
 #include <linux/kstrtox.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
@@ -15,13 +18,17 @@
 #include <linux/regulator/consumer.h>
 #include <linux/suspend.h>
 #include <linux/sysfs.h>
+#include <linux/workqueue.h>
 
 #define VBUS_OFF_SETTLE_MS	500
+#define STATUS_POLL_MS		50
 
 struct pwrseq_quectel_data {
 	u32 power_on_pulse_ms;
 	u32 power_off_pulse_ms;
 	u32 reset_pulse_ms;
+	/* Longest power-down after the power off pulse */
+	u32 power_down_ms;
 };
 
 struct pwrseq_quectel {
@@ -29,12 +36,16 @@ struct pwrseq_quectel {
 	struct mutex lock;
 	struct gpio_desc *power_gpio;
 	struct gpio_desc *reset_gpio;
+	struct gpio_desc *status_gpio;
 	struct regulator *vbus;
 	struct notifier_block pm_nb;
 	bool vbus_off;
+	struct delayed_work power_watch;
+	unsigned long power_watch_end;
 	u32 power_on_pulse_ms;
 	u32 power_off_pulse_ms;
 	u32 reset_pulse_ms;
+	u32 power_down_ms;
 };
 
 static void pwrseq_quectel_pulse(struct gpio_desc *gpiod, u32 pulse_ms)
@@ -42,6 +53,82 @@ static void pwrseq_quectel_pulse(struct gpio_desc *gpiod, u32 pulse_ms)
 	gpiod_set_value_cansleep(gpiod, 1);
 	msleep(pulse_ms);
 	gpiod_set_value_cansleep(gpiod, 0);
+}
+
+static bool pwrseq_quectel_is_on(struct pwrseq_quectel *pwrseq)
+{
+	return gpiod_get_value_cansleep(pwrseq->status_gpio) > 0;
+}
+
+static void pwrseq_quectel_power_on(struct pwrseq_quectel *pwrseq)
+{
+	dev_info(pwrseq->dev, "modem power on\n");
+	pwrseq_quectel_pulse(pwrseq->power_gpio, pwrseq->power_on_pulse_ms);
+}
+
+static void pwrseq_quectel_power_watch(struct work_struct *work)
+{
+	struct pwrseq_quectel *pwrseq =
+		container_of(to_delayed_work(work), struct pwrseq_quectel,
+			     power_watch);
+
+	guard(mutex)(&pwrseq->lock);
+
+	if (!pwrseq_quectel_is_on(pwrseq)) {
+		dev_info(pwrseq->dev, "modem was powering down\n");
+		pwrseq_quectel_power_on(pwrseq);
+	} else if (time_before(jiffies, pwrseq->power_watch_end)) {
+		queue_delayed_work(system_freezable_wq, &pwrseq->power_watch,
+				   msecs_to_jiffies(STATUS_POLL_MS));
+	}
+}
+
+/*
+ * PWRKEY toggles the modem. After a reset that skipped the shutdown callback
+ * the modem still runs and the power on pulse would switch it off. STATUS
+ * shows a modem that is powering down as on too. Such a modem needs the pulse
+ * once it is off, so watch STATUS for the time a power-down takes.
+ */
+static void pwrseq_quectel_ensure_on(struct pwrseq_quectel *pwrseq)
+{
+	if (!pwrseq->status_gpio || !pwrseq_quectel_is_on(pwrseq)) {
+		pwrseq_quectel_power_on(pwrseq);
+		return;
+	}
+
+	dev_info(pwrseq->dev, "modem already on\n");
+	pwrseq->power_watch_end =
+		jiffies + msecs_to_jiffies(pwrseq->power_down_ms);
+	queue_delayed_work(system_freezable_wq, &pwrseq->power_watch,
+			   msecs_to_jiffies(STATUS_POLL_MS));
+}
+
+static void pwrseq_quectel_power_off(struct pwrseq_quectel *pwrseq)
+{
+	int on;
+
+	if (pwrseq->status_gpio && !pwrseq_quectel_is_on(pwrseq)) {
+		dev_info(pwrseq->dev, "modem already off\n");
+		return;
+	}
+
+	dev_info(pwrseq->dev, "modem power off\n");
+	pwrseq_quectel_pulse(pwrseq->power_gpio, pwrseq->power_off_pulse_ms);
+
+	if (!pwrseq->status_gpio)
+		return;
+
+	/*
+	 * After a restart the probe reads STATUS, which shows the modem as on
+	 * until the end of the power-down.
+	 */
+	if (read_poll_timeout(gpiod_get_value_cansleep, on, on <= 0,
+			      STATUS_POLL_MS * USEC_PER_MSEC,
+			      pwrseq->power_down_ms * USEC_PER_MSEC, false,
+			      pwrseq->status_gpio))
+		dev_warn(pwrseq->dev,
+			 "modem still on %u ms after the power off pulse\n",
+			 pwrseq->power_down_ms);
 }
 
 static ssize_t power_on_pulse_ms_show(struct device *dev,
@@ -252,9 +339,16 @@ static int pwrseq_quectel_probe(struct platform_device *pdev)
 		return ret;
 	}
 
+	pwrseq->status_gpio =
+		devm_gpiod_get_optional(&pdev->dev, "status", GPIOD_IN);
+	if (IS_ERR(pwrseq->status_gpio))
+		return dev_err_probe(&pdev->dev, PTR_ERR(pwrseq->status_gpio),
+				     "Could not get status GPIO\n");
+
 	pwrseq->power_on_pulse_ms = data->power_on_pulse_ms;
 	pwrseq->power_off_pulse_ms = data->power_off_pulse_ms;
 	pwrseq->reset_pulse_ms = data->reset_pulse_ms;
+	pwrseq->power_down_ms = data->power_down_ms;
 	device_property_read_u32(&pdev->dev, "power-on-pulse-ms",
 				 &pwrseq->power_on_pulse_ms);
 	device_property_read_u32(&pdev->dev, "power-off-pulse-ms",
@@ -262,15 +356,17 @@ static int pwrseq_quectel_probe(struct platform_device *pdev)
 	device_property_read_u32(&pdev->dev, "reset-pulse-ms",
 				 &pwrseq->reset_pulse_ms);
 
+	ret = devm_delayed_work_autocancel(&pdev->dev, &pwrseq->power_watch,
+					   pwrseq_quectel_power_watch);
+	if (ret)
+		return ret;
+
 	ret = pwrseq_quectel_vbus_init(pwrseq);
 	if (ret)
 		return ret;
 
-	if (pwrseq->power_gpio) {
-		dev_info(&pdev->dev, "modem power on\n");
-		pwrseq_quectel_pulse(pwrseq->power_gpio,
-				     pwrseq->power_on_pulse_ms);
-	}
+	if (pwrseq->power_gpio)
+		pwrseq_quectel_ensure_on(pwrseq);
 
 	platform_set_drvdata(pdev, pwrseq);
 
@@ -284,28 +380,32 @@ static void pwrseq_quectel_shutdown(struct platform_device *pdev)
 	if (!pwrseq->power_gpio)
 		return;
 
+	cancel_delayed_work_sync(&pwrseq->power_watch);
+
 	guard(mutex)(&pwrseq->lock);
 
-	dev_info(&pdev->dev, "modem power off\n");
-	pwrseq_quectel_pulse(pwrseq->power_gpio, pwrseq->power_off_pulse_ms);
+	pwrseq_quectel_power_off(pwrseq);
 }
 
 static const struct pwrseq_quectel_data ag35_data = {
 	.power_on_pulse_ms = 500,
 	.power_off_pulse_ms = 650,
 	.reset_pulse_ms = 460,
+	.power_down_ms = 30000,
 };
 
 static const struct pwrseq_quectel_data eg915k_data = {
 	.power_on_pulse_ms = 700,
 	.power_off_pulse_ms = 650,
 	.reset_pulse_ms = 300,
+	.power_down_ms = 11000,
 };
 
 static const struct pwrseq_quectel_data eg915n_data = {
 	.power_on_pulse_ms = 500,
 	.power_off_pulse_ms = 650,
 	.reset_pulse_ms = 300,
+	.power_down_ms = 15000,
 };
 
 static const struct of_device_id pwrseq_quectel_of_match[] = {
