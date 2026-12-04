@@ -26,6 +26,8 @@
 #define QUECTEL_USB_VENDOR_ID	0x2c7c
 /* VBUS at the modem is far below the level of the disconnect by then */
 #define VBUS_OFF_TIMEOUT_MS	2000
+/* The modem enumerates within a second of VBUS coming back */
+#define USB_BACK_TIMEOUT_MS	2000
 #define STATUS_POLL_MS		50
 
 struct pwrseq_quectel_data {
@@ -46,7 +48,9 @@ struct pwrseq_quectel {
 	struct notifier_block pm_nb;
 	struct notifier_block usb_nb;
 	struct completion left_usb;
+	struct delayed_work usb_check;
 	bool vbus_off;
+	bool vbus_cycled;
 	struct delayed_work power_watch;
 	unsigned long power_watch_end;
 	u32 power_on_pulse_ms;
@@ -304,6 +308,62 @@ static void pwrseq_quectel_wait_left_usb(struct pwrseq_quectel *pwrseq)
 			 VBUS_OFF_TIMEOUT_MS);
 }
 
+static int pwrseq_quectel_set_vbus(struct pwrseq_quectel *pwrseq, bool on)
+{
+	int ret;
+
+	if (on)
+		ret = regulator_enable(pwrseq->vbus);
+	else
+		ret = regulator_disable(pwrseq->vbus);
+	if (ret) {
+		dev_err(pwrseq->dev, "failed to %s VBUS: %d\n",
+			on ? "restore" : "cut", ret);
+		return ret;
+	}
+
+	pwrseq->vbus_off = !on;
+	dev_info(pwrseq->dev, "modem VBUS %s\n", on ? "on" : "off");
+
+	return 0;
+}
+
+/*
+ * A modem that was still on the bus when the system went to sleep can stay
+ * off USB after the resume. It comes back once VBUS went away and returned.
+ */
+static void pwrseq_quectel_usb_check(struct work_struct *work)
+{
+	struct pwrseq_quectel *pwrseq =
+		container_of(to_delayed_work(work), struct pwrseq_quectel,
+			     usb_check);
+
+	if (pwrseq_quectel_on_usb())
+		return;
+
+	if (pwrseq->status_gpio && !pwrseq_quectel_is_on(pwrseq))
+		return;
+
+	if (pwrseq->vbus_cycled) {
+		dev_err(pwrseq->dev,
+			"modem not back on USB after a VBUS cycle\n");
+		return;
+	}
+
+	dev_warn(pwrseq->dev,
+		 "modem not back on USB %u ms after resume, cycling VBUS\n",
+		 USB_BACK_TIMEOUT_MS);
+	if (pwrseq_quectel_set_vbus(pwrseq, false))
+		return;
+	msleep(VBUS_OFF_TIMEOUT_MS);
+	if (pwrseq_quectel_set_vbus(pwrseq, true))
+		return;
+
+	pwrseq->vbus_cycled = true;
+	queue_delayed_work(system_long_wq, &pwrseq->usb_check,
+			   msecs_to_jiffies(USB_BACK_TIMEOUT_MS));
+}
+
 /*
  * The modem only enters sleep mode while its USB link is suspended or
  * disconnected. In Standby the USB PHY loses power and cannot hold the link
@@ -315,32 +375,28 @@ static int pwrseq_quectel_pm_notify(struct notifier_block *nb,
 	struct pwrseq_quectel *pwrseq =
 		container_of(nb, struct pwrseq_quectel, pm_nb);
 	bool on_usb;
-	int ret;
 
 	switch (action) {
 	case PM_SUSPEND_PREPARE:
+		cancel_delayed_work_sync(&pwrseq->usb_check);
+		if (pwrseq->vbus_off)
+			break;
 		reinit_completion(&pwrseq->left_usb);
 		on_usb = pwrseq_quectel_on_usb();
-		ret = regulator_disable(pwrseq->vbus);
-		if (ret) {
-			dev_err(pwrseq->dev, "failed to cut VBUS: %d\n", ret);
+		if (pwrseq_quectel_set_vbus(pwrseq, false))
 			break;
-		}
-		pwrseq->vbus_off = true;
-		dev_info(pwrseq->dev, "modem VBUS off\n");
 		if (on_usb)
 			pwrseq_quectel_wait_left_usb(pwrseq);
 		break;
 	case PM_POST_SUSPEND:
 		if (!pwrseq->vbus_off)
 			break;
-		ret = regulator_enable(pwrseq->vbus);
-		if (ret) {
-			dev_err(pwrseq->dev, "failed to restore VBUS: %d\n", ret);
+		if (pwrseq_quectel_set_vbus(pwrseq, true))
 			break;
-		}
-		pwrseq->vbus_off = false;
-		dev_info(pwrseq->dev, "modem VBUS on\n");
+		pwrseq->vbus_cycled = false;
+		if (IS_ENABLED(CONFIG_USB))
+			queue_delayed_work(system_long_wq, &pwrseq->usb_check,
+					   msecs_to_jiffies(USB_BACK_TIMEOUT_MS));
 		break;
 	}
 
@@ -352,6 +408,7 @@ static void pwrseq_quectel_vbus_release(void *data)
 	struct pwrseq_quectel *pwrseq = data;
 
 	unregister_pm_notifier(&pwrseq->pm_nb);
+	cancel_delayed_work_sync(&pwrseq->usb_check);
 	pwrseq_quectel_usb_unregister(pwrseq);
 	if (!pwrseq->vbus_off)
 		regulator_disable(pwrseq->vbus);
@@ -376,6 +433,7 @@ static int pwrseq_quectel_vbus_init(struct pwrseq_quectel *pwrseq)
 		return dev_err_probe(dev, ret, "Could not enable VBUS\n");
 
 	init_completion(&pwrseq->left_usb);
+	INIT_DELAYED_WORK(&pwrseq->usb_check, pwrseq_quectel_usb_check);
 	pwrseq_quectel_usb_register(pwrseq);
 
 	pwrseq->pm_nb.notifier_call = pwrseq_quectel_pm_notify;
@@ -463,6 +521,8 @@ static void pwrseq_quectel_shutdown(struct platform_device *pdev)
 		return;
 
 	cancel_delayed_work_sync(&pwrseq->power_watch);
+	if (pwrseq->vbus)
+		cancel_delayed_work_sync(&pwrseq->usb_check);
 
 	guard(mutex)(&pwrseq->lock);
 
