@@ -28,6 +28,15 @@ properties:
     maxItems: 1
     description: GPIO connected to the modem RESET input.
 
+  status-gpios:
+    maxItems: 1
+    description: |
+      GPIO connected to the modem STATUS output, asserted while the modem is
+      on. The EG915K and the EG915N drive it high then, the open-drain output
+      of the AG35 pulls it low. PWRKEY toggles the modem between on and off,
+      so with this line the driver only asserts PWRKEY when the modem is in
+      the other state.
+
   vbus-supply:
     description: |
       Supply of the modem USB_VBUS input. It is switched off during system
@@ -62,6 +71,7 @@ examples:
         compatible = "quectel,eg915n-pwrseq";
         power-gpios = <&gpioa 1 GPIO_ACTIVE_HIGH>;
         reset-gpios = <&gpioa 2 GPIO_ACTIVE_HIGH>;
+        status-gpios = <&gpioa 3 GPIO_ACTIVE_HIGH>;
         power-on-pulse-ms = <600>;
         vbus-supply = <&modem_vbus>;
     };
