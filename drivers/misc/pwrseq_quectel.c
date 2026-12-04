@@ -28,6 +28,8 @@
 #define VBUS_OFF_TIMEOUT_MS	2000
 /* The modem enumerates within a second of VBUS coming back */
 #define USB_BACK_TIMEOUT_MS	2000
+/* VBUS switched on again right after the cut stays off on the TCU Nova */
+#define VBUS_OFF_MIN_MS		100
 #define STATUS_POLL_MS		50
 
 struct pwrseq_quectel_data {
@@ -50,6 +52,7 @@ struct pwrseq_quectel {
 	struct completion left_usb;
 	struct delayed_work usb_check;
 	bool vbus_off;
+	ktime_t vbus_cut;
 	bool vbus_cycled;
 	struct delayed_work power_watch;
 	unsigned long power_watch_end;
@@ -308,14 +311,25 @@ static void pwrseq_quectel_wait_left_usb(struct pwrseq_quectel *pwrseq)
 			 VBUS_OFF_TIMEOUT_MS);
 }
 
+static void pwrseq_quectel_wait_vbus_off(struct pwrseq_quectel *pwrseq)
+{
+	s64 off_ms = ktime_ms_delta(ktime_get_boottime(), pwrseq->vbus_cut);
+
+	if (off_ms < VBUS_OFF_MIN_MS)
+		msleep(VBUS_OFF_MIN_MS - off_ms);
+}
+
 static int pwrseq_quectel_set_vbus(struct pwrseq_quectel *pwrseq, bool on)
 {
 	int ret;
 
-	if (on)
+	if (on) {
+		pwrseq_quectel_wait_vbus_off(pwrseq);
 		ret = regulator_enable(pwrseq->vbus);
-	else
+	} else {
 		ret = regulator_disable(pwrseq->vbus);
+		pwrseq->vbus_cut = ktime_get_boottime();
+	}
 	if (ret) {
 		dev_err(pwrseq->dev, "failed to %s VBUS: %d\n",
 			on ? "restore" : "cut", ret);
@@ -411,7 +425,9 @@ static void pwrseq_quectel_vbus_release(void *data)
 	cancel_delayed_work_sync(&pwrseq->usb_check);
 	pwrseq_quectel_usb_unregister(pwrseq);
 	if (!pwrseq->vbus_off)
-		regulator_disable(pwrseq->vbus);
+		pwrseq_quectel_set_vbus(pwrseq, false);
+	/* The next bind switches VBUS on and knows nothing of this cut */
+	pwrseq_quectel_wait_vbus_off(pwrseq);
 }
 
 static int pwrseq_quectel_vbus_init(struct pwrseq_quectel *pwrseq)
