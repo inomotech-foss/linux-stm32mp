@@ -90,6 +90,9 @@ static void pwrseq_quectel_power_watch(struct work_struct *work)
 
 	if (!pwrseq_quectel_is_on(pwrseq)) {
 		dev_info(pwrseq->dev, "modem was powering down\n");
+		/* A modem that starts attaches to USB on its own */
+		if (pwrseq->vbus)
+			cancel_delayed_work(&pwrseq->usb_check);
 		pwrseq_quectel_power_on(pwrseq);
 	} else if (time_before(jiffies, pwrseq->power_watch_end)) {
 		queue_delayed_work(system_freezable_wq, &pwrseq->power_watch,
@@ -101,7 +104,8 @@ static void pwrseq_quectel_power_watch(struct work_struct *work)
  * PWRKEY toggles the modem. After a reset that skipped the shutdown callback
  * the modem still runs and the power on pulse would switch it off. STATUS
  * shows a modem that is powering down as on too. Such a modem needs the pulse
- * once it is off, so watch STATUS for the time a power-down takes.
+ * once it is off, so watch STATUS for the time a power-down takes. A modem that
+ * is still on after that time kept running and has to be on USB.
  */
 static void pwrseq_quectel_ensure_on(struct pwrseq_quectel *pwrseq)
 {
@@ -115,6 +119,9 @@ static void pwrseq_quectel_ensure_on(struct pwrseq_quectel *pwrseq)
 		jiffies + msecs_to_jiffies(pwrseq->power_down_ms);
 	queue_delayed_work(system_freezable_wq, &pwrseq->power_watch,
 			   msecs_to_jiffies(STATUS_POLL_MS));
+	if (pwrseq->vbus && IS_ENABLED(CONFIG_USB))
+		queue_delayed_work(system_long_wq, &pwrseq->usb_check,
+				   msecs_to_jiffies(pwrseq->power_down_ms));
 }
 
 static void pwrseq_quectel_power_off(struct pwrseq_quectel *pwrseq)
@@ -344,7 +351,8 @@ static int pwrseq_quectel_set_vbus(struct pwrseq_quectel *pwrseq, bool on)
 
 /*
  * A modem that was still on the bus when the system went to sleep can stay
- * off USB after the resume. It comes back once VBUS went away and returned.
+ * off USB after the resume, and so can a modem that kept running through a
+ * reset. It comes back once VBUS went away and returned.
  */
 static void pwrseq_quectel_usb_check(struct work_struct *work)
 {
@@ -364,9 +372,7 @@ static void pwrseq_quectel_usb_check(struct work_struct *work)
 		return;
 	}
 
-	dev_warn(pwrseq->dev,
-		 "modem not back on USB %u ms after resume, cycling VBUS\n",
-		 USB_BACK_TIMEOUT_MS);
+	dev_warn(pwrseq->dev, "modem on but not on USB, cycling VBUS\n");
 	if (pwrseq_quectel_set_vbus(pwrseq, false))
 		return;
 	msleep(VBUS_OFF_TIMEOUT_MS);
