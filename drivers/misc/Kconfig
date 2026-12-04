@@ -478,6 +478,7 @@ config STM32_OMM
 config PWRSEQ_QUECTEL
 	tristate "Quectel Modems GPIO Power sequences"
 	depends on GPIOLIB && OF
+	depends on USB || !USB
 	help
 	  This driver performs the power sequences used to power and reset
 	  Quectel modems.
@@ -488,7 +489,8 @@ config PWRSEQ_QUECTEL
 	  asserts PWRKEY when the modem is not in the wanted state yet.
 	  The driver can also switch the modem USB VBUS supply off during
 	  system suspend, so that the modem can enter sleep mode independently
-	  of the state of the bus.
+	  of the state of the bus. The suspend goes on once the modem has left
+	  the bus.
 
 	  This driver can also be built as a module.  If so, the module
 	  will be called pwrseq_quectel.

@@ -4,12 +4,14 @@
  *
  * Copyright (C) 2026 Victor Bertin <victor.bertin@b-on.com>
  */
+#include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/devm-helpers.h>
 #include <linux/gpio/consumer.h>
 #include <linux/iopoll.h>
 #include <linux/jiffies.h>
 #include <linux/kstrtox.h>
+#include <linux/ktime.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -18,9 +20,12 @@
 #include <linux/regulator/consumer.h>
 #include <linux/suspend.h>
 #include <linux/sysfs.h>
+#include <linux/usb.h>
 #include <linux/workqueue.h>
 
-#define VBUS_OFF_SETTLE_MS	500
+#define QUECTEL_USB_VENDOR_ID	0x2c7c
+/* VBUS at the modem is far below the level of the disconnect by then */
+#define VBUS_OFF_TIMEOUT_MS	2000
 #define STATUS_POLL_MS		50
 
 struct pwrseq_quectel_data {
@@ -39,6 +44,8 @@ struct pwrseq_quectel {
 	struct gpio_desc *status_gpio;
 	struct regulator *vbus;
 	struct notifier_block pm_nb;
+	struct notifier_block usb_nb;
+	struct completion left_usb;
 	bool vbus_off;
 	struct delayed_work power_watch;
 	unsigned long power_watch_end;
@@ -230,6 +237,73 @@ static struct attribute *pwrseq_quectel_attrs[] = {
 };
 ATTRIBUTE_GROUPS(pwrseq_quectel);
 
+#if IS_ENABLED(CONFIG_USB)
+static int pwrseq_quectel_is_modem(struct usb_device *udev, void *data)
+{
+	return le16_to_cpu(udev->descriptor.idVendor) == QUECTEL_USB_VENDOR_ID;
+}
+
+static bool pwrseq_quectel_on_usb(void)
+{
+	return usb_for_each_dev(NULL, pwrseq_quectel_is_modem);
+}
+
+static int pwrseq_quectel_usb_notify(struct notifier_block *nb,
+				     unsigned long action, void *data)
+{
+	struct pwrseq_quectel *pwrseq =
+		container_of(nb, struct pwrseq_quectel, usb_nb);
+
+	if (action == USB_DEVICE_REMOVE && pwrseq_quectel_is_modem(data, NULL))
+		complete(&pwrseq->left_usb);
+
+	return NOTIFY_OK;
+}
+
+static void pwrseq_quectel_usb_register(struct pwrseq_quectel *pwrseq)
+{
+	pwrseq->usb_nb.notifier_call = pwrseq_quectel_usb_notify;
+	usb_register_notify(&pwrseq->usb_nb);
+}
+
+static void pwrseq_quectel_usb_unregister(struct pwrseq_quectel *pwrseq)
+{
+	usb_unregister_notify(&pwrseq->usb_nb);
+}
+#else
+static bool pwrseq_quectel_on_usb(void)
+{
+	return false;
+}
+
+static void pwrseq_quectel_usb_register(struct pwrseq_quectel *pwrseq)
+{
+}
+
+static void pwrseq_quectel_usb_unregister(struct pwrseq_quectel *pwrseq)
+{
+}
+#endif
+
+/*
+ * The USB core has to handle the disconnect before tasks freeze. A modem that
+ * is still on the bus by then stalls the resume and can stay off USB after it.
+ */
+static void pwrseq_quectel_wait_left_usb(struct pwrseq_quectel *pwrseq)
+{
+	ktime_t cut = ktime_get();
+
+	if (wait_for_completion_timeout(&pwrseq->left_usb,
+					msecs_to_jiffies(VBUS_OFF_TIMEOUT_MS)))
+		dev_info(pwrseq->dev,
+			 "modem left USB %lld ms after the VBUS cut\n",
+			 ktime_ms_delta(ktime_get(), cut));
+	else
+		dev_warn(pwrseq->dev,
+			 "modem still on USB %u ms after the VBUS cut\n",
+			 VBUS_OFF_TIMEOUT_MS);
+}
+
 /*
  * The modem only enters sleep mode while its USB link is suspended or
  * disconnected. In Standby the USB PHY loses power and cannot hold the link
@@ -240,10 +314,13 @@ static int pwrseq_quectel_pm_notify(struct notifier_block *nb,
 {
 	struct pwrseq_quectel *pwrseq =
 		container_of(nb, struct pwrseq_quectel, pm_nb);
+	bool on_usb;
 	int ret;
 
 	switch (action) {
 	case PM_SUSPEND_PREPARE:
+		reinit_completion(&pwrseq->left_usb);
+		on_usb = pwrseq_quectel_on_usb();
 		ret = regulator_disable(pwrseq->vbus);
 		if (ret) {
 			dev_err(pwrseq->dev, "failed to cut VBUS: %d\n", ret);
@@ -251,8 +328,8 @@ static int pwrseq_quectel_pm_notify(struct notifier_block *nb,
 		}
 		pwrseq->vbus_off = true;
 		dev_info(pwrseq->dev, "modem VBUS off\n");
-		/* Let the USB core handle the disconnect before tasks freeze */
-		msleep(VBUS_OFF_SETTLE_MS);
+		if (on_usb)
+			pwrseq_quectel_wait_left_usb(pwrseq);
 		break;
 	case PM_POST_SUSPEND:
 		if (!pwrseq->vbus_off)
@@ -275,6 +352,7 @@ static void pwrseq_quectel_vbus_release(void *data)
 	struct pwrseq_quectel *pwrseq = data;
 
 	unregister_pm_notifier(&pwrseq->pm_nb);
+	pwrseq_quectel_usb_unregister(pwrseq);
 	if (!pwrseq->vbus_off)
 		regulator_disable(pwrseq->vbus);
 }
@@ -297,9 +375,13 @@ static int pwrseq_quectel_vbus_init(struct pwrseq_quectel *pwrseq)
 	if (ret)
 		return dev_err_probe(dev, ret, "Could not enable VBUS\n");
 
+	init_completion(&pwrseq->left_usb);
+	pwrseq_quectel_usb_register(pwrseq);
+
 	pwrseq->pm_nb.notifier_call = pwrseq_quectel_pm_notify;
 	ret = register_pm_notifier(&pwrseq->pm_nb);
 	if (ret) {
+		pwrseq_quectel_usb_unregister(pwrseq);
 		regulator_disable(pwrseq->vbus);
 		return dev_err_probe(dev, ret, "Could not register PM notifier\n");
 	}
