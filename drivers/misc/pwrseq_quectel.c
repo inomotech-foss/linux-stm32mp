@@ -28,6 +28,8 @@
 #define VBUS_OFF_TIMEOUT_MS	2000
 /* The modem enumerates within a second of VBUS coming back */
 #define USB_BACK_TIMEOUT_MS	2000
+/* A modem that starts takes several seconds to reach USB */
+#define USB_START_TIMEOUT_MS	30000
 /* VBUS switched on again right after the cut stays off on the TCU Nova */
 #define VBUS_OFF_MIN_MS		100
 #define STATUS_POLL_MS		50
@@ -54,6 +56,7 @@ struct pwrseq_quectel {
 	bool vbus_off;
 	ktime_t vbus_cut;
 	bool vbus_cycled;
+	bool restarted;
 	struct delayed_work power_watch;
 	unsigned long power_watch_end;
 	u32 power_on_pulse_ms;
@@ -350,9 +353,39 @@ static int pwrseq_quectel_set_vbus(struct pwrseq_quectel *pwrseq, bool on)
 }
 
 /*
+ * PWRKEY toggles the modem, so the power on pulse has to wait until STATUS
+ * shows the modem as off.
+ */
+static void pwrseq_quectel_restart(struct pwrseq_quectel *pwrseq)
+{
+	if (!pwrseq->power_gpio || !pwrseq->status_gpio) {
+		dev_err(pwrseq->dev,
+			"modem not back on USB after a VBUS cycle\n");
+		return;
+	}
+
+	dev_warn(pwrseq->dev,
+		 "modem not back on USB after a VBUS cycle, restarting it\n");
+	/* The watch would answer this power-down with a pulse of its own */
+	cancel_delayed_work_sync(&pwrseq->power_watch);
+
+	guard(mutex)(&pwrseq->lock);
+
+	pwrseq_quectel_power_off(pwrseq);
+	if (pwrseq_quectel_is_on(pwrseq))
+		return;
+	pwrseq_quectel_power_on(pwrseq);
+
+	pwrseq->restarted = true;
+	queue_delayed_work(system_long_wq, &pwrseq->usb_check,
+			   msecs_to_jiffies(USB_START_TIMEOUT_MS));
+}
+
+/*
  * A modem that was still on the bus when the system went to sleep can stay
  * off USB after the resume, and so can a modem that kept running through a
- * reset. It comes back once VBUS went away and returned.
+ * reset. It comes back once VBUS went away and returned. A modem that still
+ * stays away gets restarted.
  */
 static void pwrseq_quectel_usb_check(struct work_struct *work)
 {
@@ -363,12 +396,16 @@ static void pwrseq_quectel_usb_check(struct work_struct *work)
 	if (pwrseq_quectel_on_usb())
 		return;
 
+	if (pwrseq->restarted) {
+		dev_err(pwrseq->dev, "modem not back on USB after a restart\n");
+		return;
+	}
+
 	if (pwrseq->status_gpio && !pwrseq_quectel_is_on(pwrseq))
 		return;
 
 	if (pwrseq->vbus_cycled) {
-		dev_err(pwrseq->dev,
-			"modem not back on USB after a VBUS cycle\n");
+		pwrseq_quectel_restart(pwrseq);
 		return;
 	}
 
@@ -414,6 +451,7 @@ static int pwrseq_quectel_pm_notify(struct notifier_block *nb,
 		if (pwrseq_quectel_set_vbus(pwrseq, true))
 			break;
 		pwrseq->vbus_cycled = false;
+		pwrseq->restarted = false;
 		if (IS_ENABLED(CONFIG_USB))
 			queue_delayed_work(system_long_wq, &pwrseq->usb_check,
 					   msecs_to_jiffies(USB_BACK_TIMEOUT_MS));
