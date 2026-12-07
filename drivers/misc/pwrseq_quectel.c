@@ -83,6 +83,12 @@ static void pwrseq_quectel_power_on(struct pwrseq_quectel *pwrseq)
 	pwrseq_quectel_pulse(pwrseq->power_gpio, pwrseq->power_on_pulse_ms);
 }
 
+static void pwrseq_quectel_reset(struct pwrseq_quectel *pwrseq)
+{
+	dev_info(pwrseq->dev, "modem reset\n");
+	pwrseq_quectel_pulse(pwrseq->reset_gpio, pwrseq->reset_pulse_ms);
+}
+
 static void pwrseq_quectel_power_watch(struct work_struct *work)
 {
 	struct pwrseq_quectel *pwrseq =
@@ -241,8 +247,7 @@ static ssize_t reset_store(struct device *dev, struct device_attribute *attr,
 
 	guard(mutex)(&pwrseq->lock);
 
-	dev_info(dev, "modem reset\n");
-	pwrseq_quectel_pulse(pwrseq->reset_gpio, pwrseq->reset_pulse_ms);
+	pwrseq_quectel_reset(pwrseq);
 
 	return count;
 }
@@ -354,7 +359,8 @@ static int pwrseq_quectel_set_vbus(struct pwrseq_quectel *pwrseq, bool on)
 
 /*
  * PWRKEY toggles the modem, so the power on pulse has to wait until STATUS
- * shows the modem as off.
+ * shows the modem as off. A modem that ignores the power off pulse still
+ * takes a reset and starts again by itself.
  */
 static void pwrseq_quectel_restart(struct pwrseq_quectel *pwrseq)
 {
@@ -372,9 +378,12 @@ static void pwrseq_quectel_restart(struct pwrseq_quectel *pwrseq)
 	guard(mutex)(&pwrseq->lock);
 
 	pwrseq_quectel_power_off(pwrseq);
-	if (pwrseq_quectel_is_on(pwrseq))
+	if (!pwrseq_quectel_is_on(pwrseq))
+		pwrseq_quectel_power_on(pwrseq);
+	else if (pwrseq->reset_gpio)
+		pwrseq_quectel_reset(pwrseq);
+	else
 		return;
-	pwrseq_quectel_power_on(pwrseq);
 
 	pwrseq->restarted = true;
 	queue_delayed_work(system_long_wq, &pwrseq->usb_check,
